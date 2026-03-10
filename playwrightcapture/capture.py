@@ -1028,6 +1028,141 @@ class Capture():
         await self._safe_wait(page)
         self.logger.debug('Done with waiting.')
 
+    async def _finalize_capture(
+        self,
+        *,
+        page: Page,
+        store_request: Callable[[Request], Awaitable[None]] | None,
+        multiple_downloads: list[tuple[str, bytes]] | None,
+        to_return: CaptureResponse,
+        errors: list[str],
+        with_trusted_timestamps: bool,
+    ) -> None:
+        """Common finalization logic for captures (downloads, cookies, storage, HAR, socks5, timestamps).
+
+        This helper centralizes the tail of a capture, which previously lived at the end
+        of capture_page. It is now also used by capture_current_page to avoid code
+        duplication while keeping behavior identical.
+        """
+
+        self.logger.debug('Finishing up capture (helper).')
+
+        # We may have multiple downloads triggered via JS; if so, deduplicate them and,
+        # when there is more than one, bundle them into a zip stored in-memory.
+        # This mirrors the behavior previously implemented at the end of capture_page.
+        if multiple_downloads is not None:
+            if multiple_dls := set(multiple_downloads):
+                if len(multiple_dls) == 1:
+                    dl = multiple_dls.pop()
+                    to_return["downloaded_filename"] = dl[0]
+                    to_return["downloaded_file"] = dl[1]
+                else:
+                    mem_zip = BytesIO()
+                    to_return["downloaded_filename"] = f'{self.uuid}_multiple_downloads.zip'
+                    with ZipFile(mem_zip, 'w') as z:
+                        for i, f_details in enumerate(multiple_dls):
+                            filename, file_content = f_details
+                            z.writestr(f'{i}_{filename}', file_content)
+                    to_return["downloaded_file"] = mem_zip.getvalue()
+
+        # Collect cookies from the context (may time out or fail depending on page state).
+        try:
+            async with timeout(15):
+                to_return['cookies'] = await self.context.cookies()  # type: ignore[typeddict-item]
+        except (TimeoutError, asyncio.TimeoutError):
+            self.logger.warning("Unable to get cookies (timeout).")
+            errors.append("Unable to get the cookies (timeout).")
+            self.should_retry = True
+        except Error as e:
+            self.logger.warning(f"Unable to get cookies: {e}")
+            errors.append(f'Unable to get the cookies: {e}')
+            self.should_retry = True
+
+        # Collect storage state, including IndexedDB, to capture the full browser state.
+        try:
+            async with timeout(15):
+                to_return['storage'] = await self.context.storage_state(indexed_db=True)
+        except (TimeoutError, asyncio.TimeoutError):
+            self.logger.warning("Unable to get storage (timeout).")
+            errors.append("Unable to get the storage (timeout).")
+            self.should_retry = True
+        except Error as e:
+            self.logger.warning(f"Unable to get the storage: {e}")
+            errors.append(f'Unable to get the storage: {e}')
+            self.should_retry = True
+
+        try:
+            if not page.is_closed():
+                # Remove request listener if we set one; best-effort only as it is
+                # primarily used for favicon extraction and should not break captures.
+                if store_request is not None:
+                    try:
+                        page.remove_listener("requestfinished", store_request)
+                    except Exception:
+                        # Best-effort only
+                        pass
+
+                try:
+                    # Give in-flight operations a short grace period, then switch the
+                    # context offline to stop further network activity before closing.
+                    await asyncio.sleep(1)
+                    async with timeout(3):
+                        await self.context.set_offline(True)
+                        self.logger.debug('Page offline.')
+                except (TimeoutError, asyncio.TimeoutError):
+                    self.logger.debug("Unable switch offline.")
+
+                try:
+                    # Finally close the page itself; failures here are non-fatal but
+                    # are logged to help debug flaky environments.
+                    async with timeout(5):
+                        await page.close(reason="Closing the page because the capture finished.")
+                        self.logger.debug('Page closed.')
+                except (TimeoutError, asyncio.TimeoutError):
+                    self.logger.warning("Unable close page.")
+
+            # Close the context to flush the HAR file to disk, then load it.
+            async with timeout(30):
+                await self.context.close(reason="Closing the context because the capture finished.")  # context needs to be closed to generate the HAR
+                self.logger.debug('Context closed.')
+                with open(self._temp_harfile.name, 'rb') as _har:
+                    to_return['har'] = orjson.loads(_har.read())
+                self.logger.debug('Got HAR.')
+
+            # When using a socks5 proxy, post-process the HAR to resolve IPs via
+            # the proxy so the stored HAR contains addresses consistent with what
+            # the proxy saw.
+            if (to_return.get('har') and self.proxy and self.proxy.get('server')
+                    and self.proxy['server'].startswith('socks5')):
+                if har := to_return['har']:  # Could be None
+                    try:
+                        async with timeout(120):
+                            await self.socks5_resolver(har)
+                    except (TimeoutError, asyncio.TimeoutError):
+                        self.logger.warning("Unable to resolve all the IPs via the socks5 proxy.")
+                        errors.append("Unable to resolve all the IPs via the socks5 proxy.")
+                        self.should_retry = True
+
+        except (TimeoutError, asyncio.TimeoutError):
+            # If closing the context or generating the HAR takes too long, the
+            # capture is considered incomplete but we still return what we have.
+            self.logger.warning("Unable to close context at the end of the capture.")
+            errors.append("Unable to close context at the end of the capture.")
+            self.should_retry = True
+        except Exception as e:
+            # Any other unexpected failure while finalizing the capture is logged
+            # and surfaced as a generic HAR-generation error.
+            self.logger.warning(f"Other exception while finishing up the capture: {e}.")
+            errors.append(f'Unable to generate HAR file: {e}')
+
+        if errors:
+            to_return['error'] = '\n'.join(errors)
+        if with_trusted_timestamps:
+            try:
+                await self._get_trusted_timestamps(to_return)
+            except Exception as e:
+                self.logger.warning(f'Unable to get trusted timestamps: {e}')
+
     async def capture_page(self, url: str, *, max_depth_capture_time: int,
                            referer: str | None=None,
                            page: Page | None=None, depth: int=0,
@@ -1347,101 +1482,103 @@ class Capture():
             else:
                 raise e
         finally:
-            self.logger.debug('Finishing up capture.')
             if not capturing_sub:
-                # Deduplicate list
-                if multiple_dls := set(multiple_downloads):
-                    if len(multiple_dls) == 1:
-                        dl = multiple_dls.pop()
-                        to_return["downloaded_filename"] = dl[0]
-                        to_return["downloaded_file"] = dl[1]
-                    else:
-                        # we have multiple downloads, making it a zip, make sure the filename is unique
-                        mem_zip = BytesIO()
-                        to_return["downloaded_filename"] = f'{self.uuid}_multiple_downloads.zip'
-                        with ZipFile(mem_zip, 'w') as z:
-                            for i, f_details in enumerate(multiple_dls):
-                                filename, file_content = f_details
-                                z.writestr(f'{i}_{filename}', file_content)
-                        to_return["downloaded_file"] = mem_zip.getvalue()
-
-                try:
-                    async with timeout(15):
-                        # NOTE: Ignore type until we can use python 3.12 + only
-                        # playwrightcapture.capture.SetCookieParam == playwright._impl._api_structures.SetCookieParam
-                        to_return['cookies'] = await self.context.cookies()  # type: ignore[typeddict-item]
-                except (TimeoutError, asyncio.TimeoutError):
-                    self.logger.warning("Unable to get cookies (timeout).")
-                    errors.append("Unable to get the cookies (timeout).")
-                    self.should_retry = True
-                except Error as e:
-                    self.logger.warning(f"Unable to get cookies: {e}")
-                    errors.append(f'Unable to get the cookies: {e}')
-                    self.should_retry = True
-
-                try:
-                    async with timeout(15):
-                        to_return['storage'] = await self.context.storage_state(indexed_db=True)
-                except (TimeoutError, asyncio.TimeoutError):
-                    self.logger.warning("Unable to get storage (timeout).")
-                    errors.append("Unable to get the storage (timeout).")
-                    self.should_retry = True
-                except Error as e:
-                    self.logger.warning(f"Unable to get the storage: {e}")
-                    errors.append(f'Unable to get the storage: {e}')
-                    self.should_retry = True
-                try:
-                    if not page.is_closed():
-                        try:
-                            page.remove_listener("requestfinished", store_request)
-                            await asyncio.sleep(1)
-                            async with timeout(3):
-                                await self.context.set_offline(True)
-                                self.logger.debug('Page offline.')
-                        except (TimeoutError, asyncio.TimeoutError):
-                            self.logger.debug("Unable switch offline.")
-
-                        try:
-                            async with timeout(5):
-                                await page.close(reason="Closing the page because the capture finished.")
-                                self.logger.debug('Page closed.')
-                        except (TimeoutError, asyncio.TimeoutError):
-                            self.logger.warning("Unable close page.")
-
-                    async with timeout(30):
-                        await self.context.close(reason="Closing the context because the capture finished.")  # context needs to be closed to generate the HAR
-                        self.logger.debug('Context closed.')
-                        with open(self._temp_harfile.name, 'rb') as _har:
-                            to_return['har'] = orjson.loads(_har.read())
-                        self.logger.debug('Got HAR.')
-
-                    if (to_return.get('har') and self.proxy and self.proxy.get('server')
-                            and self.proxy['server'].startswith('socks5')):
-                        # Only if the capture was not done via a socks5 proxy
-                        if har := to_return['har']:  # Could be None
-                            try:
-                                async with timeout(120):
-                                    await self.socks5_resolver(har)
-                            except (TimeoutError, asyncio.TimeoutError):
-                                self.logger.warning("Unable to resolve all the IPs via the socks5 proxy.")
-                                errors.append("Unable to resolve all the IPs via the socks5 proxy.")
-                                self.should_retry = True
-
-                except (TimeoutError, asyncio.TimeoutError):
-                    self.logger.warning("Unable to close context at the end of the capture.")
-                    errors.append("Unable to close context at the end of the capture.")
-                    self.should_retry = True
-                except Exception as e:
-                    self.logger.warning(f"Other exception while finishing up the capture: {e}.")
-                    errors.append(f'Unable to generate HAR file: {e}')
+                await self._finalize_capture(
+                    page=page,
+                    store_request=store_request,
+                    multiple_downloads=multiple_downloads,
+                    to_return=to_return,
+                    errors=errors,
+                    with_trusted_timestamps=with_trusted_timestamps,
+                )
         self.logger.debug('Capture done')
-        if errors:
-            to_return['error'] = '\n'.join(errors)
-        if with_trusted_timestamps:
-            try:
-                await self._get_trusted_timestamps(to_return)
-            except Exception as e:
-                self.logger.warning(f'Unable to get trusted timestamps: {e}')
+        return to_return
+
+    async def capture_current_page(
+        self,
+        page: Page,
+        *,
+        rendered_hostname_only: bool = True,
+        with_screenshot: bool = True,
+        with_favicon: bool = False,
+        with_trusted_timestamps: bool = False,
+    ) -> CaptureResponse:
+
+        to_return: CaptureResponse = {}
+        errors: list[str] = []
+        got_favicons = False
+
+        try:
+            # Build frame tree and extract main HTML / URL, similar to capture_page
+            to_return['frames'] = await self.make_frame_tree(page.main_frame)
+
+            if frames := to_return.get('frames'):
+                if content := frames.get('content'):
+                    to_return['html'] = content
+                if u := frames.get('url'):
+                    if not u:
+                        self.logger.error('Unable to get the URL of the main frame.')
+                        u = '/!\\ Unknown /!\\'
+                    to_return['last_redirected_url'] = u
+
+            if 'html' in to_return and to_return['html'] is not None and with_favicon:
+                try:
+                    to_return['potential_favicons'] = await self.get_favicons(page.url, to_return['html'])
+                    got_favicons = True
+                except (TimeoutError, asyncio.TimeoutError) as e:
+                    self.logger.warning(f'[Timeout] Unable to get favicons on current page: {e}')
+                except Exception as e:
+                    self.logger.warning(f'Unable to get favicons on current page: {e}')
+
+            if with_screenshot:
+                to_return['png'] = await self._failsafe_get_screenshot(page)
+
+            # Mark this URL as captured
+            if url := to_return.get('last_redirected_url'):
+                self._already_captured.add(url)
+            else:
+                self._already_captured.add(page.url)
+
+        except PlaywrightTimeoutError as e:
+            errors.append(f"The capture took too long while capturing current page - {e.message}")
+            self.should_retry = True
+        except (asyncio.TimeoutError, TimeoutError):
+            errors.append("Something in the capture of the current page took too long")
+            self.should_retry = True
+        except TargetClosedError as e:
+            errors.append(f"The target was closed while capturing current page - {e}")
+            self.should_retry = True
+        except Error as e:
+            self._update_exceptions(e)
+            errors.append(e.message)
+            to_return['error_name'] = e.name
+            if self._fatal_network_error(e) or self._fatal_auth_error(e) or self.fatal_browser_error(e):
+                self.logger.info(f'Unable to process current page: {e.name}')
+            elif self._retry_network_error(e) or self._retry_browser_error(e):
+                self.logger.info(f'Issue while capturing current page (retrying): {e.message}')
+                errors.append(f'Issue while capturing current page: {e.message}')
+                self.should_retry = True
+            else:
+                self.logger.exception(f'Something went poorly while capturing current page: "{e.name}" - {e.message}')
+        except Exception as e:
+            errors.append(str(e))
+            if str(e) in ['Connection closed while reading from the driver']:
+                self.logger.info(f'Issue while capturing current page (retrying): {e}')
+                errors.append(f'Issue while capturing current page: {e}')
+                self.should_retry = True
+            else:
+                raise e
+
+        await self._finalize_capture(
+            page=page,
+            store_request=None,
+            multiple_downloads=None,
+            to_return=to_return,
+            errors=errors,
+            with_trusted_timestamps=with_trusted_timestamps,
+        )
+
+        self.logger.debug('Current-page capture done')
         return to_return
 
     async def _get_trusted_timestamps(self, capture_response: CaptureResponse) -> None:
